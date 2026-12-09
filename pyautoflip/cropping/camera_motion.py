@@ -202,59 +202,28 @@ class CameraMotionHandler:
             return [fixed_window] * total_frames
 
         elif camera_mode == CameraMotionMode.PANNING:
-            # For panning, create a linear motion from first to last position
-            # This creates a smooth constant-velocity pan
-            start_x, start_y = key_xs[0], key_ys[0]
-            end_x, end_y = key_xs[-1], key_ys[-1]
-
-            # Create linearly spaced values from start to end
-            x_values = np.linspace(start_x, end_x, total_frames).astype(int)
-            y_values = np.linspace(start_y, end_y, total_frames).astype(int)
-
-            logger.debug(
-                f"PANNING mode: interpolating from ({start_x}, {start_y}) to ({end_x}, {end_y}) across {total_frames} frames"
+            # A pan goes in one direction, but not always at constant speed.
+            # Pass through every key position (monotone cubic) instead of a
+            # straight line from first to last, which could leave the subject
+            # out of frame at the middle key frames.
+            interp_xs, interp_ys = self._smooth_path(
+                key_frame_indices, key_xs, key_ys, total_frames
             )
-
-            # Log some interpolation samples
-            sample_indices = [
-                0,
-                total_frames // 4,
-                total_frames // 2,
-                3 * total_frames // 4,
-                total_frames - 1,
+            logger.debug(
+                f"PANNING mode: monotone path through {len(key_frame_indices)} key positions "
+                f"from ({key_xs[0]}, {key_ys[0]}) to ({key_xs[-1]}, {key_ys[-1]})"
+            )
+            return [
+                (x, y, crop_width, crop_height) for x, y in zip(interp_xs, interp_ys)
             ]
-            sample_indices = [i for i in sample_indices if i < total_frames]
-
-            for i in sample_indices:
-                logger.debug(
-                    f"Frame {i}: interpolated position ({x_values[i]}, {y_values[i]})"
-                )
-
-            return [(x, y, crop_width, crop_height) for x, y in zip(x_values, y_values)]
 
         else:  # TRACKING mode - use interpolation for smooth tracking
-            from scipy.interpolate import interp1d
-
-            # Create interpolation functions for x and y
-            x_interp = interp1d(
-                key_frame_indices,
-                key_xs,
-                kind="linear",
-                bounds_error=False,
-                fill_value=(key_xs[0], key_xs[-1]),
+            # Monotone cubic through the key positions: no velocity jumps at key
+            # frames, no overshoot, and positions that stay equal (dead zone
+            # holds) stay perfectly still.
+            interp_xs, interp_ys = self._smooth_path(
+                key_frame_indices, key_xs, key_ys, total_frames
             )
-            y_interp = interp1d(
-                key_frame_indices,
-                key_ys,
-                kind="linear",
-                bounds_error=False,
-                fill_value=(key_ys[0], key_ys[-1]),
-            )
-
-            # Interpolate for all frames
-            frame_indices = np.arange(total_frames)
-            interp_xs = x_interp(frame_indices).astype(int)
-            interp_ys = y_interp(frame_indices).astype(int)
 
             logger.debug(
                 f"TRACKING mode: interpolating between {len(key_frame_indices)} key positions across {total_frames} frames"
@@ -279,6 +248,26 @@ class CameraMotionHandler:
             return [
                 (x, y, crop_width, crop_height) for x, y in zip(interp_xs, interp_ys)
             ]
+
+    @staticmethod
+    def _smooth_path(
+        key_frame_indices: List[int],
+        key_xs: List[int],
+        key_ys: List[int],
+        total_frames: int,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Monotone cubic (PCHIP) interpolation through the key positions.
+        Frames before the first / after the last key frame hold that position.
+        """
+        from scipy.interpolate import PchipInterpolator
+
+        frames = np.clip(
+            np.arange(total_frames), key_frame_indices[0], key_frame_indices[-1]
+        )
+        xs = PchipInterpolator(key_frame_indices, key_xs)(frames)
+        ys = PchipInterpolator(key_frame_indices, key_ys)(frames)
+        return np.rint(xs).astype(int), np.rint(ys).astype(int)
 
     def smooth_trajectory(
         self,

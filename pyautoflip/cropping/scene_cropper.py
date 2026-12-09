@@ -11,7 +11,7 @@ from typing import List, Dict, Tuple, Any
 
 import numpy as np
 
-from pyautoflip.cropping.frame_crop_region import FrameCropRegionComputer
+from pyautoflip.cropping.subject_selector import PrimarySubjectCropper
 from pyautoflip.cropping.camera_motion import CameraMotionHandler
 from pyautoflip.cropping.padding_effects import PaddingEffectGenerator
 from pyautoflip.cropping.detection_utils import DetectionProcessor
@@ -159,7 +159,9 @@ class SceneCropper:
             frame_width, frame_height, self.target_aspect_ratio
         )
 
-        self.frame_crop_computer = FrameCropRegionComputer(
+        # Fixed-size windows that follow one primary subject per scene
+        # (replaces the union-of-required-regions logic, which caused padding)
+        self.frame_crop_computer = PrimarySubjectCropper(
             target_width=target_width, target_height=target_height
         )
         return target_width, target_height
@@ -244,33 +246,20 @@ class SceneCropper:
     ) -> List[Tuple]:
         """Compute crop regions for key frames."""
         crop_regions_start = time.time()
-        key_crop_regions = []
 
-        for idx in key_frame_indices:
-            # Get detections for this frame
-            frame_detections = processed_detections.get(idx, [])
+        # The primary subject is chosen once for the whole scene, so the crop
+        # does not switch between subjects from one key frame to the next.
+        detections_per_key_frame = [
+            processed_detections.get(idx, []) for idx in key_frame_indices
+        ]
+        key_crop_regions = self.frame_crop_computer.compute_key_crop_regions(
+            detections_per_key_frame, frame_width, frame_height
+        )
 
-            if frame_detections:
-                # Compute optimal crop region
-                (
-                    crop_region,
-                    crop_score,
-                ) = self.frame_crop_computer.compute_frame_crop_region(
-                    frame_detections, frame_width, frame_height
-                )
-
-                logger.debug(
-                    f"Frame {idx} - crop region: {crop_region}, score: {crop_score:.2f}"
-                )
-                key_crop_regions.append((crop_region, crop_score))
-            else:
-                logger.debug(f"Frame {idx} - no detections, using default center crop")
-                # Default to center crop if no detections
-                default_x = (frame_width - target_width) // 2
-                default_y = (frame_height - target_height) // 2
-                key_crop_regions.append(
-                    ((default_x, default_y, target_width, target_height), 0.0)
-                )
+        for idx, (crop_region, crop_score) in zip(key_frame_indices, key_crop_regions):
+            logger.debug(
+                f"Frame {idx} - crop region: {crop_region}, score: {crop_score:.3f}"
+            )
 
         crop_regions_end = time.time()
         logger.debug(
@@ -452,10 +441,10 @@ class SceneCropper:
         # Get frame dimensions and convert coordinates - fast operations
         frame_height, frame_width = frame.shape[:2]
         x_rel, y_rel, w_rel, h_rel = crop_window
-        x = int(x_rel * frame_width)
-        y = int(y_rel * frame_height)
-        crop_width = int(w_rel * frame_width)
-        crop_height = int(h_rel * frame_height)
+        x = int(round(x_rel * frame_width))
+        y = int(round(y_rel * frame_height))
+        crop_width = int(round(w_rel * frame_width))
+        crop_height = int(round(h_rel * frame_height))
 
         # Ensure even dimensions for video encoding
         if crop_width % 2 == 1:
@@ -498,8 +487,10 @@ class SceneCropper:
             )
             result = padded_frame
         else:
-            # Fast path - no padding needed
-            result = crop_region
+            # Fast path - no padding needed. Copy the slice into its own buffer:
+            # writing a view of the full frame crashed cv2.VideoWriter
+            # ("Unknown C++ exception") on long videos.
+            result = np.ascontiguousarray(crop_region)
         padding_end = time.time()
         logger.debug(f"Padding took {padding_end - padding_start:.4f} seconds")
 

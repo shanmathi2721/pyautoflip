@@ -193,13 +193,10 @@ class AutoFlipProcessor:
         logger.debug("Detecting scene boundaries...")
         start_time = time.time()
 
-        # skip scene detection for short videos (<30 seconds at 30fps)
-        duration_seconds = frame_count / 30  # assume 30fps
-        if duration_seconds < 30:
-            logger.debug(f"Video is short ({duration_seconds:.1f}s), skipping scene detection")
-            self.timing_info["shot_detection"] = time.time() - start_time
-            return [(0, frame_count)]
-
+        # Scene detection always runs. It used to be skipped for videos under
+        # 900 frames (assumed 30 fps), so cuts in short clips were ignored: one
+        # subject track was linked across different shots and the camera started
+        # panning before each cut.
         try:
             shot_boundaries = self.shot_detector.detect(input_path)
 

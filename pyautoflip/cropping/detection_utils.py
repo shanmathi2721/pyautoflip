@@ -92,7 +92,8 @@ class DetectionProcessor:
 
                 # Get object class
                 detection_class = obj.get("class", "").lower()
-                confidence = obj.get("confidence", 0)
+                # MediaPipe object detections carry "score", not "confidence"
+                confidence = obj.get("confidence", obj.get("score", 0))
 
                 # Calculate priority
                 priority = self.object_weights.get(

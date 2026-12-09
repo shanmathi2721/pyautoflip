@@ -293,10 +293,11 @@ class VideoWriter:
                 "-crf", "18",      # Quality setting
                 # "-preset", "fast", # Speed/quality tradeoff
                 "-c:a", "aac",     # AAC audio codec
-                "-vsync", "1",     # Ensure video frames are preserved
+                "-fps_mode", "cfr",  # Keep every frame at constant rate (-vsync was removed in newer ffmpeg)
                 "-map", "0:v:0",   # Use video from first input
                 "-map", "1:a:0",   # Use audio from second input
-                "-shortest",       # Match shortest input
+                # No "-shortest": it trimmed video frames when the audio track was
+                # slightly shorter, breaking frame alignment with the input.
                 "-y",              # Overwrite output file
                 self.output_path,
             ]
@@ -367,7 +368,7 @@ class VideoWriter:
             logger.warning(f"Could not combine audio and video: {e}")
             # If combining fails, use the video-only file
             if os.path.exists(self.temp_path):
-                os.rename(self.temp_path, self.output_path)
+                os.replace(self.temp_path, self.output_path)  # rename fails on Windows if the output exists
 
     def __del__(self):
         """Clean up resources."""

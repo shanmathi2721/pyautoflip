@@ -159,7 +159,7 @@ class SceneCropper:
             frame_width, frame_height, self.target_aspect_ratio
         )
 
-        # Fixed-size windows that follow one primary subject per scene
+        # Fixed-size windows on the top-scoring subject of each key frame
         # (replaces the union-of-required-regions logic, which caused padding)
         self.frame_crop_computer = PrimarySubjectCropper(
             target_width=target_width, target_height=target_height
@@ -247,8 +247,8 @@ class SceneCropper:
         """Compute crop regions for key frames."""
         crop_regions_start = time.time()
 
-        # The primary subject is chosen once for the whole scene, so the crop
-        # does not switch between subjects from one key frame to the next.
+        # Each key frame picks its own highest-scoring subject (no tracking
+        # across key frames, which failed on fast motion in long scenes).
         detections_per_key_frame = [
             processed_detections.get(idx, []) for idx in key_frame_indices
         ]

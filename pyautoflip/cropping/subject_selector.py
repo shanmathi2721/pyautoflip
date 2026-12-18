@@ -7,23 +7,21 @@ has the target aspect ratio the frame gets padded. Here the window never grows:
 
 1. Required detections in a key frame are grouped into subjects (a face whose
    centre lies inside a person box belongs to that person).
-2. Subjects are linked across the scene's key frames into tracks by nearest
-   centre.
-3. ONE track is chosen for the whole scene: the one with the highest score
-   summed over all key frames (size x centrality x class). Because the choice is
-   made once per scene, the crop never flips between subjects from one key frame
-   to the next.
-4. A fixed target_width x target_height window is placed on that subject. A dead
-   zone keeps the window still while the subject stays in its central part and
-   fully inside it, so detector noise does not move the camera. Key frames where
-   the subject was not detected keep the previous position.
+2. In EACH key frame, the subject with the highest score (priority x size x
+   centrality) is chosen. There is no tracking across key frames: linking
+   subjects by position breaks on fast motion and long scenes, so every key
+   frame decides on its own.
+3. A fixed target_width x target_height window is placed on that subject. A dead
+   zone keeps the window still while the chosen subject stays in its central
+   part and fully inside it, so detector noise does not move the camera. Key
+   frames with no required subject keep the previous position.
 
 The window always has the target aspect ratio, so no padding is ever needed.
 """
 
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("autoflip.cropping.subject_selector")
@@ -47,26 +45,13 @@ class Subject:
         return x + w / 2, y + h / 2
 
 
-@dataclass
-class Track:
-    """The same subject followed across key frames."""
-
-    subjects: Dict[int, Subject] = field(default_factory=dict)  # key position -> subject
-    last_center: Tuple[float, float] = (0.0, 0.0)
-
-    @property
-    def score(self) -> float:
-        return sum(s.score for s in self.subjects.values())
-
-
 class PrimarySubjectCropper:
-    """Computes fixed-size crop windows that follow one primary subject per scene."""
+    """Computes fixed-size crop windows on the top-scoring subject of each key frame."""
 
     def __init__(
         self,
         target_width: int,
         target_height: int,
-        match_distance: float = 0.4,
         dead_zone: float = 0.25,
         face_bonus: float = 1.2,
         center_weight: float = 0.8,
@@ -75,8 +60,6 @@ class PrimarySubjectCropper:
         Args:
             target_width: Crop window width in pixels (never changes).
             target_height: Crop window height in pixels (never changes).
-            match_distance: Max centre distance (fraction of frame size) to link a
-                subject to the same track in the next key frame.
             dead_zone: Fraction of the window on each side that the subject's focus
                 point may drift into before the window moves. 0.25 = the subject
                 may move freely within the middle 50% of the window.
@@ -86,7 +69,6 @@ class PrimarySubjectCropper:
         """
         self.target_width = target_width
         self.target_height = target_height
-        self.match_distance = match_distance
         self.dead_zone = dead_zone
         self.face_bonus = face_bonus
         self.center_weight = center_weight
@@ -121,9 +103,7 @@ class PrimarySubjectCropper:
             self._build_subjects(dets, frame_width, frame_height)
             for dets in detections_per_key_frame
         ]
-        tracks = self._link_tracks(subjects_per_key, frame_width, frame_height)
-
-        if not tracks:
+        if not any(subjects_per_key):
             logger.debug("No required subjects in scene - using centre crop")
             centre = (
                 ((frame_width - win_w) // 2, (frame_height - win_h) // 2, win_w, win_h),
@@ -131,18 +111,18 @@ class PrimarySubjectCropper:
             )
             return [centre] * num_keys
 
-        primary = max(tracks, key=lambda t: t.score)
-        for i, t in enumerate(sorted(tracks, key=lambda t: -t.score)):
-            first = t.subjects[min(t.subjects)]
-            logger.debug(
-                f"Track {i}: {first.label} seen in {len(t.subjects)}/{num_keys} key frames, "
-                f"score={t.score:.3f}, first centre=({first.center[0]:.0f}, {first.center[1]:.0f})"
-                + ("  <- primary subject" if t is primary else "")
-            )
+        # Pick the highest-scoring subject in every key frame independently
+        chosen: List[Optional[Subject]] = []
+        for key_pos, subjects in enumerate(subjects_per_key):
+            best = max(subjects, key=lambda s: s.score) if subjects else None
+            chosen.append(best)
+            if best is not None:
+                logger.debug(
+                    f"Key frame {key_pos}: {len(subjects)} subject(s), chose {best.label} "
+                    f"score={best.score:.3f} centre=({best.center[0]:.0f}, {best.center[1]:.0f})"
+                )
 
-        return self._place_windows(
-            primary, num_keys, win_w, win_h, frame_width, frame_height
-        )
+        return self._place_windows(chosen, win_w, win_h, frame_width, frame_height)
 
     # --------------------------------------------------------------- subjects
 
@@ -227,66 +207,27 @@ class PrimarySubjectCropper:
         centrality = 1.0 - self.center_weight * off_centre
         return priority * math.sqrt(area_fraction) * centrality
 
-    # ----------------------------------------------------------------- tracks
-
-    def _link_tracks(
-        self,
-        subjects_per_key: List[List[Subject]],
-        frame_width: int,
-        frame_height: int,
-    ) -> List[Track]:
-        """Link subjects across key frames by greedy nearest-centre matching."""
-        tracks: List[Track] = []
-
-        def distance(a: Tuple[float, float], b: Tuple[float, float]) -> float:
-            return math.hypot((a[0] - b[0]) / frame_width, (a[1] - b[1]) / frame_height)
-
-        for key_pos, subjects in enumerate(subjects_per_key):
-            pairs = sorted(
-                (distance(track.last_center, subj.center), ti, si)
-                for ti, track in enumerate(tracks)
-                for si, subj in enumerate(subjects)
-            )
-            matched_tracks, matched_subjects = set(), set()
-            for dist, ti, si in pairs:
-                if dist > self.match_distance:
-                    break
-                if ti in matched_tracks or si in matched_subjects:
-                    continue
-                tracks[ti].subjects[key_pos] = subjects[si]
-                tracks[ti].last_center = subjects[si].center
-                matched_tracks.add(ti)
-                matched_subjects.add(si)
-
-            for si, subj in enumerate(subjects):
-                if si not in matched_subjects:
-                    tracks.append(Track(subjects={key_pos: subj}, last_center=subj.center))
-
-        return tracks
-
     # ---------------------------------------------------------------- windows
 
     def _place_windows(
         self,
-        track: Track,
-        num_keys: int,
+        chosen: List[Optional[Subject]],
         win_w: int,
         win_h: int,
         frame_width: int,
         frame_height: int,
     ) -> List[Tuple[Tuple[int, int, int, int], float]]:
-        """Place a fixed-size window on the subject at every key frame."""
-        # Key frames before the subject first appears use its first position
-        first_key = min(track.subjects)
+        """Place a fixed-size window on each key frame's chosen subject."""
+        # Key frames before the first detected subject use its position
+        first = next(s for s in chosen if s is not None)
         prev_x, prev_y = self._ideal_position(
-            track.subjects[first_key], win_w, win_h, frame_width, frame_height
+            first, win_w, win_h, frame_width, frame_height
         )
 
         regions = []
-        for key_pos in range(num_keys):
-            subject = track.subjects.get(key_pos)
+        for key_pos, subject in enumerate(chosen):
             if subject is None:
-                # Not detected here: hold the camera still
+                # Nothing detected here: hold the camera still
                 regions.append(((prev_x, prev_y, win_w, win_h), 0.0))
                 continue
 

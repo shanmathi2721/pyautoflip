@@ -7,14 +7,19 @@ has the target aspect ratio the frame gets padded. Here the window never grows:
 
 1. Required detections in a key frame are grouped into subjects (a face whose
    centre lies inside a person box belongs to that person).
-2. In EACH key frame, the subject with the highest score (priority x size x
-   centrality) is chosen. There is no tracking across key frames: linking
-   subjects by position breaks on fast motion and long scenes, so every key
-   frame decides on its own.
-3. A fixed target_width x target_height window is placed on that subject. A dead
-   zone keeps the window still while the chosen subject stays in its central
-   part and fully inside it, so detector noise does not move the camera. Key
-   frames with no required subject keep the previous position.
+2. An anchor subject is chosen per key frame. By default it is the subject with
+   the highest score (priority x size x centrality), but the subject already in
+   the previous window (matched by overlap, not by tracking) stays the anchor
+   unless another subject scores clearly higher (switch_margin). This stops the
+   camera flip-flopping between people with similar scores.
+3. The window is filled greedily: the anchor is always framed, then the other
+   subjects are added in score order if the union still fits inside the fixed
+   window. Two people stay together when there is room; otherwise only the
+   anchor is kept.
+4. A fixed target_width x target_height window is placed on the framed group. A
+   dead zone keeps the window still while the group stays in its central part
+   and fully inside it, so detector noise does not move the camera. Key frames
+   with no required subject keep the previous position.
 
 The window always has the target aspect ratio, so no padding is ever needed.
 """
@@ -23,6 +28,8 @@ import logging
 import math
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+
+from pyautoflip.cropping.frame_crop_region import fit_boxes_greedily
 
 logger = logging.getLogger("autoflip.cropping.subject_selector")
 
@@ -45,8 +52,17 @@ class Subject:
         return x + w / 2, y + h / 2
 
 
+@dataclass
+class _Group:
+    """The subjects framed together in one key frame."""
+
+    members: List[Subject]
+    target: Subject  # what the window is placed on (the anchor, or the union)
+
+
 class PrimarySubjectCropper:
-    """Computes fixed-size crop windows on the top-scoring subject of each key frame."""
+    """Computes fixed-size crop windows that frame an anchor subject per key frame,
+    plus any other subjects that fit alongside it."""
 
     def __init__(
         self,
@@ -55,6 +71,8 @@ class PrimarySubjectCropper:
         dead_zone: float = 0.25,
         face_bonus: float = 1.2,
         center_weight: float = 0.8,
+        switch_margin: float = 0.25,
+        incumbent_overlap: float = 0.5,
     ):
         """
         Args:
@@ -66,12 +84,20 @@ class PrimarySubjectCropper:
             face_bonus: Score multiplier for a person whose face is visible.
             center_weight: How strongly subjects near the frame centre are
                 preferred (0 = no preference, 1 = subjects at the edge score 0).
+            switch_margin: The subject already in the previous window stays the
+                anchor unless another subject's score is more than this fraction
+                higher (0.25 = 25% higher).
+            incumbent_overlap: Fraction of a subject's focus area (face, or body
+                when no face) that must lie inside the previous window for it to
+                count as the subject already on screen.
         """
         self.target_width = target_width
         self.target_height = target_height
         self.dead_zone = dead_zone
         self.face_bonus = face_bonus
         self.center_weight = center_weight
+        self.switch_margin = switch_margin
+        self.incumbent_overlap = incumbent_overlap
 
     # ------------------------------------------------------------------ public
 
@@ -111,18 +137,59 @@ class PrimarySubjectCropper:
             )
             return [centre] * num_keys
 
-        # Pick the highest-scoring subject in every key frame independently
-        chosen: List[Optional[Subject]] = []
-        for key_pos, subjects in enumerate(subjects_per_key):
-            best = max(subjects, key=lambda s: s.score) if subjects else None
-            chosen.append(best)
-            if best is not None:
-                logger.debug(
-                    f"Key frame {key_pos}: {len(subjects)} subject(s), chose {best.label} "
-                    f"score={best.score:.3f} centre=({best.center[0]:.0f}, {best.center[1]:.0f})"
-                )
+        regions: List[Optional[Tuple[Tuple[int, int, int, int], float]]] = []
+        prev_pos: Optional[Tuple[int, int]] = None
 
-        return self._place_windows(chosen, win_w, win_h, frame_width, frame_height)
+        for key_pos, subjects in enumerate(subjects_per_key):
+            if not subjects:
+                # Nothing detected here: hold the camera still (leading key
+                # frames are filled in below once the first position is known)
+                regions.append(
+                    None
+                    if prev_pos is None
+                    else ((prev_pos[0], prev_pos[1], win_w, win_h), 0.0)
+                )
+                continue
+
+            anchor = self._choose_anchor(subjects, prev_pos, win_w, win_h)
+            group = self._fill_window(anchor, subjects, win_w, win_h)
+            logger.debug(
+                f"Key frame {key_pos}: {len(subjects)} subject(s), anchor {anchor.label} "
+                f"score={anchor.score:.3f} centre=({anchor.center[0]:.0f}, "
+                f"{anchor.center[1]:.0f}), framing {len(group.members)} subject(s)"
+            )
+
+            ideal_x, ideal_y = self._ideal_position(
+                group.target, win_w, win_h, frame_width, frame_height
+            )
+            if prev_pos is None:
+                new_x, new_y = ideal_x, ideal_y
+            else:
+                x, y, w, h = group.target.box
+                fx, fy, fw, fh = group.target.focus
+                prev_x, prev_y = prev_pos
+                new_x = (
+                    prev_x
+                    if self._still_framed(x, w, fx, fw, prev_x, win_w)
+                    else ideal_x
+                )
+                new_y = (
+                    prev_y
+                    if self._still_framed(y, h, fy, fh, prev_y, win_h)
+                    else ideal_y
+                )
+                if (new_x, new_y) != prev_pos:
+                    logger.debug(
+                        f"Key frame {key_pos}: framing left the dead zone, window moves "
+                        f"{prev_pos} -> ({new_x}, {new_y})"
+                    )
+
+            prev_pos = (new_x, new_y)
+            regions.append(((new_x, new_y, win_w, win_h), group.target.score))
+
+        # Key frames before the first detected subject use its position
+        first_window = next(r for r in regions if r is not None)[0]
+        return [r if r is not None else (first_window, 0.0) for r in regions]
 
     # --------------------------------------------------------------- subjects
 
@@ -209,54 +276,77 @@ class PrimarySubjectCropper:
 
     # ---------------------------------------------------------------- windows
 
-    def _place_windows(
+    def _choose_anchor(
         self,
-        chosen: List[Optional[Subject]],
+        subjects: List[Subject],
+        prev_pos: Optional[Tuple[int, int]],
         win_w: int,
         win_h: int,
-        frame_width: int,
-        frame_height: int,
-    ) -> List[Tuple[Tuple[int, int, int, int], float]]:
-        """Place a fixed-size window on each key frame's chosen subject."""
-        # Key frames before the first detected subject use its position
-        first = next(s for s in chosen if s is not None)
-        prev_x, prev_y = self._ideal_position(
-            first, win_w, win_h, frame_width, frame_height
+    ) -> Subject:
+        """
+        The subject the window must frame. The best-scoring subject wins, unless
+        a subject is already on screen in the previous window and the best one
+        is not clearly (switch_margin) better than it.
+        """
+        best = max(subjects, key=lambda s: s.score)
+        if prev_pos is None:
+            return best
+
+        prev_window = (prev_pos[0], prev_pos[1], win_w, win_h)
+        on_screen = [
+            s
+            for s in subjects
+            if self._fraction_inside(s.focus, prev_window) >= self.incumbent_overlap
+        ]
+        if not on_screen:
+            return best
+
+        incumbent = max(on_screen, key=lambda s: s.score)
+        if best.score > incumbent.score * (1.0 + self.switch_margin):
+            logger.debug(
+                f"Switching to {best.label} (score {best.score:.3f} > "
+                f"{1.0 + self.switch_margin:.2f} x {incumbent.score:.3f})"
+            )
+            return best
+        return incumbent
+
+    def _fill_window(
+        self, anchor: Subject, subjects: List[Subject], win_w: int, win_h: int
+    ) -> "_Group":
+        """
+        Greedily add subjects (by score) to the anchor while their union still
+        fits inside the window.
+        """
+        ordered = [anchor] + sorted(
+            (s for s in subjects if s is not anchor),
+            key=lambda s: s.score,
+            reverse=True,
         )
+        union, kept = fit_boxes_greedily([s.box for s in ordered], win_w, win_h)
+        members = [ordered[i] for i in kept]
 
-        regions = []
-        for key_pos, subject in enumerate(chosen):
-            if subject is None:
-                # Nothing detected here: hold the camera still
-                regions.append(((prev_x, prev_y, win_w, win_h), 0.0))
-                continue
+        if len(members) == 1:
+            # Only the anchor: keep its own focus (face) for oversized bodies
+            return _Group(members=members, target=anchor)
 
-            ideal_x, ideal_y = self._ideal_position(
-                subject, win_w, win_h, frame_width, frame_height
-            )
-            x, y, w, h = subject.box
-            fx, fy, fw, fh = subject.focus
+        target = Subject(
+            box=union,
+            focus=union,  # the union fits in the window by construction
+            score=sum(s.score for s in members),
+            label="+".join(s.label for s in members),
+        )
+        return _Group(members=members, target=target)
 
-            new_x = (
-                prev_x
-                if self._still_framed(x, w, fx, fw, prev_x, win_w)
-                else ideal_x
-            )
-            new_y = (
-                prev_y
-                if self._still_framed(y, h, fy, fh, prev_y, win_h)
-                else ideal_y
-            )
-
-            if (new_x, new_y) != (prev_x, prev_y):
-                logger.debug(
-                    f"Key frame {key_pos}: subject left the dead zone, window moves "
-                    f"({prev_x}, {prev_y}) -> ({new_x}, {new_y})"
-                )
-            prev_x, prev_y = new_x, new_y
-            regions.append(((new_x, new_y, win_w, win_h), subject.score))
-
-        return regions
+    @staticmethod
+    def _fraction_inside(box: Box, window: Box) -> float:
+        """Fraction of box's area that lies inside window."""
+        x, y, w, h = box
+        wx, wy, ww, wh = window
+        if w <= 0 or h <= 0:
+            return 0.0
+        ix = max(0.0, min(x + w, wx + ww) - max(x, wx))
+        iy = max(0.0, min(y + h, wy + wh) - max(y, wy))
+        return (ix * iy) / (w * h)
 
     def _ideal_position(
         self,

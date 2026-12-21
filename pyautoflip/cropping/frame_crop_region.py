@@ -1,12 +1,60 @@
 import logging
-from typing import Dict, List, Tuple, Any
+from typing import Any, Dict, List, Sequence, Tuple
 
 logger = logging.getLogger("autoflip.cropping.frame_crop_region")
+
+# (x, y, width, height) in pixels
+Box = Tuple[float, float, float, float]
+
+
+def union_box(a: Box, b: Box) -> Box:
+    """Smallest box containing both boxes."""
+    x1 = min(a[0], b[0])
+    y1 = min(a[1], b[1])
+    x2 = max(a[0] + a[2], b[0] + b[2])
+    y2 = max(a[1] + a[3], b[1] + b[3])
+    return (x1, y1, x2 - x1, y2 - y1)
+
+
+def fit_boxes_greedily(
+    boxes: Sequence[Box], window_width: float, window_height: float
+) -> Tuple[Box, List[int]]:
+    """
+    Greedily pack boxes into one fixed-size window.
+
+    The first box is always kept. Each following box is added only if the union
+    of the kept boxes still fits inside window_width x window_height; boxes that
+    do not fit are skipped and later (smaller) ones are still tried. Pass boxes
+    in priority order, most important first.
+
+    Returns:
+        (union of the kept boxes, indices of the kept boxes)
+    """
+    if not boxes:
+        raise ValueError("fit_boxes_greedily needs at least one box")
+
+    kept = [0]
+    union = boxes[0]
+    if union[2] > window_width or union[3] > window_height:
+        # The top box alone is larger than the window: nothing else can fit
+        return union, kept
+
+    for i in range(1, len(boxes)):
+        candidate = union_box(union, boxes[i])
+        if candidate[2] <= window_width and candidate[3] <= window_height:
+            union = candidate
+            kept.append(i)
+    return union, kept
 
 
 class FrameCropRegionComputer:
     """
-    Computes optimal crop regions based on salient detections.
+    Computes a fixed-size crop region for a frame from salient detections.
+
+    The window is always target_width x target_height (clamped to the frame), so
+    it keeps the target aspect ratio and never needs padding. Required
+    detections are packed into it greedily by priority: the most important one is
+    always framed, and the others are kept only if they fit alongside it.
     """
 
     def __init__(
@@ -19,10 +67,10 @@ class FrameCropRegionComputer:
         Initialize the frame crop region computer.
 
         Args:
-            target_width: Target width for the crop window
-            target_height: Target height for the crop window
-            non_required_region_min_coverage_fraction: Minimum fraction of non-required
-                regions that must be covered (0.0-1.0)
+            target_width: Width of the crop window (never changes)
+            target_height: Height of the crop window (never changes)
+            non_required_region_min_coverage_fraction: Kept for API compatibility;
+                not used.
         """
         self.target_width = target_width
         self.target_height = target_height
@@ -40,187 +88,74 @@ class FrameCropRegionComputer:
         fused_detections: List[Dict[str, Any]],
         frame_width: int,
         frame_height: int,
-    ) -> Tuple[Tuple[int, int, int, int], float, bool]:
+    ) -> Tuple[Tuple[int, int, int, int], float]:
         """
-        Compute optimal crop region for a frame based on detections.
+        Compute the crop region for a frame based on detections.
 
         Args:
-            fused_detections: List of fused detections with required/non-required flags
+            fused_detections: List of fused detections (normalised x, y, width,
+                height, priority, is_required)
             frame_width: Width of the frame
             frame_height: Height of the frame
 
         Returns:
             Tuple containing:
-            - crop_region: (x, y, width, height) of resulting crop region
-            - crop_score: Score for the crop region
+            - crop_region: (x, y, width, height), always target-sized
+            - crop_score: Sum of the priorities of the detections it frames
         """
-        required_detections = [
-            d for d in fused_detections if d.get("is_required", False)
-        ]
+        win_w = min(self.target_width, frame_width)
+        win_h = min(self.target_height, frame_height)
 
-        # Process required detections first
-        (
-            crop_region,
-            crop_region_score,
-            crop_region_is_empty,
-        ) = self._process_required_detections(
-            required_detections, frame_width, frame_height
+        required = sorted(
+            (d for d in fused_detections if d.get("is_required", False)),
+            key=lambda d: d.get("priority", d.get("confidence", 1.0)),
+            reverse=True,
         )
 
-        # Handle empty region case and ensure boundaries
-        if crop_region_is_empty:
-            crop_region = self._create_center_crop(
-                frame_width, frame_height, self.target_width, self.target_height
+        if not required:
+            crop_region = self._place_window(
+                (0, 0, frame_width, frame_height), win_w, win_h, frame_width, frame_height
             )
-        else:
-            self._adjust_target_dimensions(crop_region)
+            logger.debug(f"No required detections - centre crop {crop_region}")
+            return crop_region, 0.0
 
-        # Ensure crop region stays within frame boundaries
-        crop_region = self._ensure_crop_within_frame(
-            crop_region, frame_width, frame_height
+        boxes = [self._to_pixels(d, frame_width, frame_height) for d in required]
+        region, kept = fit_boxes_greedily(boxes, win_w, win_h)
+        score = sum(
+            required[i].get("priority", required[i].get("confidence", 1.0))
+            for i in kept
         )
+        if len(kept) < len(required):
+            logger.debug(
+                f"Framed {len(kept)} of {len(required)} required detections "
+                f"(the rest do not fit in {win_w}x{win_h})"
+            )
 
-        logger.debug(
-            f"Final crop region: {crop_region}, score: {crop_region_score:.2f}"
-        )
+        crop_region = self._place_window(region, win_w, win_h, frame_width, frame_height)
+        logger.debug(f"Final crop region: {crop_region}, score: {score:.2f}")
+        return crop_region, score
 
-        return crop_region, crop_region_score
+    @staticmethod
+    def _to_pixels(d: Dict[str, Any], frame_width: int, frame_height: int) -> Box:
+        """Normalised detection -> pixel box clamped to the frame."""
+        x = max(0.0, d["x"] * frame_width)
+        y = max(0.0, d["y"] * frame_height)
+        x2 = min(float(frame_width), (d["x"] + d["width"]) * frame_width)
+        y2 = min(float(frame_height), (d["y"] + d["height"]) * frame_height)
+        return (x, y, max(0.0, x2 - x), max(0.0, y2 - y))
 
-    def _process_required_detections(
-        self,
-        required_detections: List[Dict[str, Any]],
-        frame_width: int,
-        frame_height: int,
-    ) -> Tuple[Tuple[int, int, int, int], float, bool]:
+    @staticmethod
+    def _place_window(
+        region: Box, win_w: int, win_h: int, frame_width: int, frame_height: int
+    ) -> Tuple[int, int, int, int]:
         """
-        Process required detections and compute initial crop region.
-
-        Args:
-            required_detections: List of required detections
-            frame_width: Width of the frame
-            frame_height: Height of the frame
-
-        Returns:
-            Tuple containing:
-            - crop_region: (x, y, width, height) of resulting crop region
-            - crop_region_score: Score for the crop region
-            - crop_region_is_empty: Whether the crop region is empty (no required detections)
+        Place a win_w x win_h window on the region, inside the frame. Centred on
+        the region; if the region is taller than the window its top (usually
+        the head) is kept in view.
         """
-        crop_region_is_empty = True
-        crop_region = (0, 0, 0, 0)  # x, y, width, height
-        crop_region_score = 0.0
-
-        # First handle required detections - union all required regions
-        for detection in required_detections:
-            detection_x = int(detection["x"] * frame_width)
-            detection_y = int(detection["y"] * frame_height)
-            detection_width = int(detection["width"] * frame_width)
-            detection_height = int(detection["height"] * frame_height)
-            detection_rect = (
-                detection_x,
-                detection_y,
-                detection_width,
-                detection_height,
-            )
-
-            # Log detection details for debugging
-            logger.debug(
-                f"Required detection: x={detection_x}, y={detection_y}, w={detection_width}, h={detection_height}, "
-                + f"class={detection.get('class', 'unknown')}, priority={detection.get('priority', 0)}"
-            )
-
-            if crop_region_is_empty:
-                crop_region = detection_rect
-                crop_region_is_empty = False
-            else:
-                # Calculate union
-                crop_region = self._compute_union_rect(crop_region, detection_rect)
-
-            # Update score
-            detection_score = detection.get(
-                "priority", detection.get("confidence", 1.0)
-            )
-            crop_region_score += detection_score
-
-        # Log initial crop region based on required detections
-        if not crop_region_is_empty:
-            logger.debug(
-                f"Initial crop region from required detections: x={crop_region[0]}, y={crop_region[1]}, "
-                + f"w={crop_region[2]}, h={crop_region[3]}, score={crop_region_score:.2f}"
-            )
-
-        return crop_region, crop_region_score, crop_region_is_empty
-
-    def _compute_union_rect(
-        self, rect1: Tuple[int, int, int, int], rect2: Tuple[int, int, int, int]
-    ) -> Tuple[int, int, int, int]:
-        """Compute the union of two rectangles."""
-        x1 = min(rect1[0], rect2[0])
-        y1 = min(rect1[1], rect2[1])
-        x2 = max(rect1[0] + rect1[2], rect2[0] + rect2[2])
-        y2 = max(rect1[1] + rect1[3], rect2[1] + rect2[3])
-        return (x1, y1, x2 - x1, y2 - y1)
-
-    def _adjust_target_dimensions(
-        self,
-        crop_region: Tuple[int, int, int, int],
-    ) -> Tuple[int, int]:
-        """Adjust target dimensions if required regions are larger."""
-        target_width = max(self.target_width, crop_region[2])
-        target_height = max(self.target_height, crop_region[3])
-
-        if (target_width != self.target_width) or (target_height != self.target_height):
-            logger.debug(
-                f"Adjusted target from {self.target_width}x{self.target_height} to {target_width}x{target_height} to fit required regions",
-            )
-            self.target_width = target_width
-            self.target_height = target_height
-
-    def _create_center_crop(
-        self, frame_width: int, frame_height: int, target_width: int, target_height: int
-    ) -> Tuple[int, int, int, int]:
-        """Create a center crop when no detections are covered."""
-        center_x = frame_width // 2 - target_width // 2
-        center_y = frame_height // 2 - target_height // 2
-        return (center_x, center_y, target_width, target_height)
-
-    def _ensure_crop_within_frame(
-        self,
-        crop_region: Tuple[int, int, int, int],
-        frame_width: int,
-        frame_height: int,
-    ) -> Tuple[int, int, int, int]:
-        """Ensure the crop region stays within frame boundaries."""
-        x, y, width, height = crop_region
-
-        # expand the crop region horizontally if it's smaller than the target width
-        if width < self.target_width:
-            logger.debug(f"crop w < target w: {width} < {self.target_width}")
-            # expand the crop region horizontally to the target width
-            x = max(0, x - (self.target_width - width) // 2)
-            width = self.target_width
-            # edge case: if the crop ends at the right edge of the frame, we need to move it to the left by the difference
-            if (x + width) > frame_width:
-                x = frame_width - width
-
-        # expand the crop region vertically if it's smaller than the target height
-        if height < self.target_height:
-            logger.debug(f"crop h < target h: {height} < {self.target_height}")
-            # expand the crop region vertically to the target height
-            y = max(0, y - (self.target_height - height) // 2)
-            height = self.target_height
-            # edge case: if the crop ends at the bottom edge of the frame, we need to move it up by the difference
-            if (y + height) > frame_height:
-                y = frame_height - height
-
-        # ensure the crop region stays within frame boundaries
-        if x < 0:
-            x = 0
-        if y < 0:
-            y = 0
-        if (x + width) > frame_width:
-            width = frame_width - x
-        if (y + height) > frame_height:
-            height = frame_height - y
-
-        return (x, y, width, height)
+        x, y, w, h = region
+        cx = x + w / 2
+        cy = y + h / 2 if h <= win_h else y + win_h / 2
+        new_x = int(round(min(max(cx - win_w / 2, 0), frame_width - win_w)))
+        new_y = int(round(min(max(cy - win_h / 2, 0), frame_height - win_h)))
+        return (new_x, new_y, win_w, win_h)

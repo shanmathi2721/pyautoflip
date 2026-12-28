@@ -22,6 +22,9 @@ has the target aspect ratio the frame gets padded. Here the window never grows:
    with no required subject keep the previous position.
 
 The window always has the target aspect ratio, so no padding is ever needed.
+
+The same logic frames whatever SceneCropper hands it as required: faces and
+people, or, in scenes without them, other detected objects or a saliency region.
 """
 
 import logging
@@ -234,10 +237,19 @@ class PrimarySubjectCropper:
             if face_box is not None:
                 priority *= self.face_bonus
 
+            # A detection may name its own focus area (normalised x, y, w, h),
+            # e.g. the saliency centre of mass; a face takes precedence
+            focus = face_box
+            if focus is None and body.get("focus") is not None:
+                fx, fy, fw, fh = body["focus"]
+                focus = to_px({"x": fx, "y": fy, "width": fw, "height": fh})
+                if focus[2] <= 0 or focus[3] <= 0:
+                    focus = None
+
             subjects.append(
                 Subject(
                     box=body_box,
-                    focus=face_box if face_box is not None else body_box,
+                    focus=focus if focus is not None else body_box,
                     score=self._score(body_box, priority, frame_width, frame_height),
                     label=body.get("class", "person"),
                 )

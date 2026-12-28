@@ -20,6 +20,83 @@ from pyautoflip.utils.visualizer import Visualizer
 # Create module-level logger
 logger = logging.getLogger("autoflip.cropping.scene_cropper")
 
+# Object fallback: ignore objects larger than this fraction of the frame
+MAX_OBJECT_AREA_FRACTION = 0.5
+
+# Saliency fallback (map values are normalised so the frame's peak is 1.0)
+SALIENCY_THRESHOLD = 0.3  # pixels above this belong to a salient blob
+SALIENCY_MIN_BLOB_AREA = 0.001  # blobs smaller than this fraction of the frame are noise
+SALIENCY_MIN_BLOB_SHARE = 0.1  # blobs with less of the total saliency are ignored
+SALIENCY_MAX_BLOBS = 3
+SALIENCY_FOCUS_SIZE = 0.1  # focus box (fraction of the frame) for blobs wider than the window
+
+
+def saliency_blobs(saliency_map: np.ndarray) -> List[Dict[str, Any]]:
+    """
+    Split a saliency map (values 0-1, peak 1) into separate salient blobs.
+
+    Each blob becomes a required pseudo-detection (normalised x, y, width,
+    height) with priority = the blob's share of the total saliency and a small
+    "focus" box on its saliency-weighted centre, used when the blob is wider
+    than the crop window. Tiny blobs (noise) and weak ones are dropped, but the
+    strongest blob is always kept, so a frame always yields one subject.
+    """
+    import cv2
+
+    map_h, map_w = saliency_map.shape[:2]
+    mask = (saliency_map > SALIENCY_THRESHOLD).astype(np.uint8)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+
+    blobs = []
+    for i in range(1, num):
+        ys, xs = np.nonzero(labels == i)
+        weights = saliency_map[ys, xs]
+        mass = float(weights.sum())
+        if mass <= 0:
+            continue
+        blobs.append(
+            {
+                "mass": mass,
+                "area": stats[i, cv2.CC_STAT_AREA] / float(map_w * map_h),
+                "box": (
+                    stats[i, cv2.CC_STAT_LEFT] / map_w,
+                    stats[i, cv2.CC_STAT_TOP] / map_h,
+                    stats[i, cv2.CC_STAT_WIDTH] / map_w,
+                    stats[i, cv2.CC_STAT_HEIGHT] / map_h,
+                ),
+                "centre": (
+                    float(np.average(xs, weights=weights)) / map_w,
+                    float(np.average(ys, weights=weights)) / map_h,
+                ),
+            }
+        )
+    if not blobs:
+        return []
+
+    blobs.sort(key=lambda b: b["mass"], reverse=True)
+    total_mass = sum(b["mass"] for b in blobs)
+    kept = [blobs[0]] + [
+        b
+        for b in blobs[1:]
+        if b["area"] >= SALIENCY_MIN_BLOB_AREA
+        and b["mass"] / total_mass >= SALIENCY_MIN_BLOB_SHARE
+    ]
+
+    half = SALIENCY_FOCUS_SIZE / 2
+    return [
+        {
+            "x": b["box"][0],
+            "y": b["box"][1],
+            "width": b["box"][2],
+            "height": b["box"][3],
+            "focus": (b["centre"][0] - half, b["centre"][1] - half, 2 * half, 2 * half),
+            "class": "saliency",
+            "priority": b["mass"] / total_mass,
+            "is_required": True,
+        }
+        for b in kept[:SALIENCY_MAX_BLOBS]
+    ]
+
 
 class SceneCropper:
     """
@@ -65,6 +142,10 @@ class SceneCropper:
         self.frame_crop_computer = (
             None  # Will be initialized when we know frame dimensions
         )
+        # Loaded only when a scene has no detections (saliency fallback)
+        self._saliency_detector = None
+        # Per key frame: the detections (or fallback subjects) the windows follow
+        self.scene_subjects: Dict[int, List[Dict[str, Any]]] = {}
 
         logger.debug(
             f"Initialized SceneCropper with target AR: {target_aspect_ratio}, "
@@ -116,6 +197,7 @@ class SceneCropper:
 
         # Step 3: Compute crop regions for key frames
         key_crop_regions = self._compute_key_crop_regions(
+            key_frames,
             key_frame_indices,
             processed_detections,
             frame_width,
@@ -125,8 +207,10 @@ class SceneCropper:
         )
 
         if self.debug_mode:
+            # Draw what the windows follow: detections, or the fallback
+            # objects / saliency blobs when the scene has no face or person
             self.__visualize_crop_regions(
-                key_frames, key_crop_regions, processed_detections
+                key_frames, key_crop_regions, self.scene_subjects
             )
 
         # Step 4: Select camera motion mode and generate windows
@@ -237,6 +321,7 @@ class SceneCropper:
 
     def _compute_key_crop_regions(
         self,
+        key_frames: Dict[int, np.ndarray],
         key_frame_indices: List[int],
         processed_detections: Dict[int, List[Dict[str, Any]]],
         frame_width: int,
@@ -250,9 +335,13 @@ class SceneCropper:
         # Each key frame picks an anchor subject (the one already on screen
         # unless another scores clearly higher; no tracking, which failed on
         # fast motion in long scenes) and adds others that fit in the window.
-        detections_per_key_frame = [
-            processed_detections.get(idx, []) for idx in key_frame_indices
-        ]
+        detections_per_key_frame = self._select_scene_subjects(
+            key_frames,
+            key_frame_indices,
+            [processed_detections.get(idx, []) for idx in key_frame_indices],
+        )
+        # What the windows actually follow, per key frame (for debug drawing)
+        self.scene_subjects = dict(zip(key_frame_indices, detections_per_key_frame))
         key_crop_regions = self.frame_crop_computer.compute_key_crop_regions(
             detections_per_key_frame, frame_width, frame_height
         )
@@ -269,13 +358,93 @@ class SceneCropper:
 
         return key_crop_regions
 
+    def _select_scene_subjects(
+        self,
+        key_frames: Dict[int, np.ndarray],
+        key_frame_indices: List[int],
+        detections_per_key_frame: List[List[Dict[str, Any]]],
+    ) -> List[List[Dict[str, Any]]]:
+        """
+        Choose what the scene's crop windows should follow, decided once per
+        scene so the camera never switches between kinds of target mid-scene:
+
+        1. Faces and people (the required detections), if any key frame has one.
+        2. Otherwise any other detected object (animal, car, product, ...), made
+           required so the subject cropper frames it. Objects covering more than
+           MAX_OBJECT_AREA_FRACTION of the frame are background and skipped.
+        3. Otherwise the salient blobs of each key frame (UNISAL), see
+           saliency_blobs.
+
+        If saliency also fails, the detections are returned unchanged and the
+        subject cropper falls back to a centre crop.
+        """
+        if any(
+            d.get("is_required", False)
+            for dets in detections_per_key_frame
+            for d in dets
+        ):
+            logger.debug("Scene subjects: faces / people")
+            return detections_per_key_frame
+
+        # Objects covering most of the frame (table, bed, couch, ...) are
+        # background, not a subject
+        objects_per_key_frame = [
+            [
+                {**d, "is_required": True}
+                for d in dets
+                if d.get("width", 0) * d.get("height", 0) <= MAX_OBJECT_AREA_FRACTION
+            ]
+            for dets in detections_per_key_frame
+        ]
+        if any(objects_per_key_frame):
+            logger.debug("Scene subjects: no face or person - using other detected objects")
+            return objects_per_key_frame
+
+        logger.debug("Scene subjects: nothing usable detected - using saliency")
+        try:
+            return [self._saliency_subjects(key_frames[idx]) for idx in key_frame_indices]
+        except Exception as e:
+            logger.warning(f"Saliency fallback failed, using centre crop: {e}")
+            return detections_per_key_frame
+
+    def _saliency_subjects(self, frame: np.ndarray) -> List[Dict[str, Any]]:
+        """
+        Turn the salient regions of a BGR frame into required pseudo-detections.
+
+        The UNISAL map is split into separate blobs instead of one box around all
+        salient pixels, so the window never centres on the empty space between
+        two regions. Up to SALIENCY_MAX_BLOBS blobs are returned, each with
+        priority = its share of the frame's total saliency. Giving the subject
+        cropper several candidates lets its usual rules apply: it stays on the
+        blob already on screen unless another is clearly stronger, so the
+        camera does not flip between regions from one key frame to the next.
+        """
+        import cv2
+
+        from pyautoflip.cropping.saliency_cropper import PROCESSING_WIDTH
+
+        if self._saliency_detector is None:
+            from pyautoflip.detection.saliency_detector import SaliencyDetector
+
+            self._saliency_detector = SaliencyDetector(model_type="images")
+
+        # Saliency only needs a small frame (UNISAL runs at 416x256 internally)
+        h, w = frame.shape[:2]
+        if w > PROCESSING_WIDTH:
+            frame = cv2.resize(frame, (PROCESSING_WIDTH, int(h * PROCESSING_WIDTH / w)))
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        saliency_map = self._saliency_detector.detect(rgb, return_map=True)[
+            "saliency_map"
+        ]
+        return saliency_blobs(saliency_map)
+
     def __visualize_crop_regions(
         self,
         key_frames: Dict[int, np.ndarray],
         key_crop_regions: List[Tuple],
         processed_detections: Dict[int, List[Dict[str, Any]]],
     ):
-        """Visualize the crop regions."""
+        """Visualize the crop regions and the subjects they follow."""
         import cv2
 
         # cleanup Visualizer SceneCropper frames

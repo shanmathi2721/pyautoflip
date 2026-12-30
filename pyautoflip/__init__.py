@@ -76,6 +76,7 @@ def reframe_video(
     padding_method: str = "blur",
     debug_mode: bool = False,
     detection_method: str = "detection",
+    encoder_preset: str = "veryfast",
     log_level: Union[int, str] = "INFO",
     log_file: Optional[str] = None,
 ) -> str:
@@ -91,6 +92,7 @@ def reframe_video(
         debug_mode: If True, enables visualization, debug frames, and debug mode processing
         detection_method: "detection" for face/object detection pipeline,
                          "saliency" for UNISAL saliency-based pipeline
+        encoder_preset: libx264 preset for the output ("veryfast", "medium", ...)
         log_level: Logging level (use LogLevel enum values or string names like 'INFO', 'DEBUG')
         log_file: Path to save logs to a file (None to log to console only)
 
@@ -106,6 +108,7 @@ def reframe_video(
         padding_method=padding_method,
         debug_mode=debug_mode,
         detection_method=detection_method,
+        encoder_preset=encoder_preset,
     )
 
     return processor.process_video(

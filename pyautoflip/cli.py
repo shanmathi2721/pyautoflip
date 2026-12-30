@@ -75,6 +75,12 @@ def parse_args(args: Optional[List[str]] = None) -> argparse.Namespace:
         default="detection",
         help="Detection method: 'detection' (face/object detection) or 'saliency' (UNISAL saliency maps). Default is 'detection'.",
     )
+    reframe_parser.add_argument(
+        "--encoder-preset",
+        choices=["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow"],
+        default="veryfast",
+        help="libx264 preset for the output video: faster presets encode quicker at slightly lower quality. Default is 'veryfast'.",
+    )
 
     parsed_args = parser.parse_args(args)
 
@@ -117,6 +123,7 @@ def main(args: Optional[List[str]] = None) -> int:
                 padding_method=parsed_args.padding_method,
                 debug_mode=parsed_args.debug,
                 detection_method=parsed_args.method,
+                encoder_preset=parsed_args.encoder_preset,
                 log_level=log_level,
                 log_file=log_file,
             )

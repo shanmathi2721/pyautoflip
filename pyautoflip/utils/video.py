@@ -2,6 +2,7 @@ import os
 import logging
 import tempfile
 import subprocess
+from fractions import Fraction
 from typing import Dict, Any, Optional
 
 import cv2
@@ -15,7 +16,7 @@ class VideoReader:
     Utility for reading video files.
 
     VideoReader provides functionality for loading video frames,
-    extracting metadata, and saving the audio stream for later use.
+    extracting metadata and checking for an audio stream.
     """
 
     def __init__(self, video_path: str):
@@ -39,9 +40,6 @@ class VideoReader:
         self.fps = self.cap.get(cv2.CAP_PROP_FPS)
         self.frame_count = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
-        # Initialize temp file for audio
-        self.audio_temp_path = None
-
     def get_metadata(self) -> Dict[str, Any]:
         """
         Get video metadata.
@@ -58,70 +56,55 @@ class VideoReader:
             "duration": self.frame_count / self.fps if self.fps > 0 else 0,
         }
 
-    def extract_audio(self) -> Optional[str]:
-        """
-        Extract audio stream from the video.
-
-        Returns:
-            Path to the extracted audio file, or None if extraction fails
-        """
-        if self.audio_temp_path:
-            return self.audio_temp_path
-
+    def has_audio(self) -> bool:
+        """Whether the video file has an audio stream (needs ffprobe)."""
         try:
-            # Create a temporary file for the audio
-            fd, self.audio_temp_path = tempfile.mkstemp(suffix=".aac")
-            os.close(fd)
-
-            # Use ffmpeg to extract audio
-            cmd = [
-                "ffmpeg",
-                "-i",
-                self.video_path,
-                "-vn",  # Skip video
-                "-acodec",
-                "copy",  # Copy audio codec
-                "-y",  # Overwrite output file
-                self.audio_temp_path,
-            ]
-
-            subprocess.run(
-                cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            result = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-select_streams", "a",
+                    "-show_entries", "stream=index",
+                    "-of", "csv=p=0",
+                    self.video_path,
+                ],
+                check=True, capture_output=True, text=True,
             )
-            logger.debug(f"Successfully extracted audio to {self.audio_temp_path}")
-            return self.audio_temp_path
+            return bool(result.stdout.strip())
         except (subprocess.SubprocessError, OSError) as e:
-            logger.warning(f"Could not extract audio from video: {str(e)}")
-            return None
+            logger.warning(f"Could not check the video for audio: {e}")
+            return False
+
+    def reopen(self) -> None:
+        """Reopen the video so the next read() returns frame 0."""
+        self.cap.release()
+        self.cap = cv2.VideoCapture(self.video_path)
+        if not self.cap.isOpened():
+            raise ValueError(f"Could not reopen video: {self.video_path}")
 
     def __del__(self):
         """Clean up resources."""
         if hasattr(self, "cap") and self.cap.isOpened():
             self.cap.release()
 
-        # Remove temporary audio file
-        if self.audio_temp_path and os.path.exists(self.audio_temp_path):
-            try:
-                os.remove(self.audio_temp_path)
-            except OSError:
-                pass
-
 
 class VideoWriter:
     """
-    Utility for writing video files.
+    Writes frames straight into one ffmpeg process.
 
-    This class provides functionality for saving video frames
-    and combining them with an audio stream.
+    ffmpeg encodes the frames with libx264 and, when an audio source is given,
+    adds its audio in the same step, so the video is encoded only once. (It used
+    to be written with OpenCV first and then encoded a second time by ffmpeg to
+    add the audio.) ffmpeg must be installed.
     """
 
     def __init__(
         self,
         output_path: str,
         fps: float = 30.0,
-        audio_path: Optional[str] = None,
-        codec: str = "mp4v",
+        audio_source: Optional[str] = None,
         frame_size: Optional[tuple] = None,
+        crf: int = 18,
+        preset: str = "veryfast",
     ):
         """
         Initialize the video writer.
@@ -129,18 +112,22 @@ class VideoWriter:
         Args:
             output_path: Path to save the output video
             fps: Frames per second for the output video
-            audio_path: Path to an audio file to combine with the video
-            codec: FourCC codec to use for the video
+            audio_source: File whose first audio stream is added (usually the
+                          input video), or None for no audio
             frame_size: Optional (width, height) tuple. If None, will be determined
                        from the first frame passed to write_frame
+            crf: libx264 quality (lower is better, 18 is visually lossless)
+            preset: libx264 speed preset (ultrafast ... veryslow); faster presets
+                    encode quicker at slightly lower quality
         """
         self.output_path = output_path
         self.fps = fps
-        self.audio_path = audio_path
-        self.codec = codec
+        self.audio_source = audio_source
         self.frame_size = frame_size
-        self.temp_path = None
-        self.writer = None
+        self.crf = crf
+        self.preset = preset
+        self.process = None
+        self._stderr = None
         self.frame_count = 0
         self.total_expected_frames = None
         self.input_frame_count = None  # Used to verify consistency
@@ -152,35 +139,72 @@ class VideoWriter:
         self.input_duration = duration
 
     def _init_writer(self, frame: np.ndarray) -> None:
-        """Initialize the video writer with the frame size."""
-        if self.writer is not None:
+        """Start ffmpeg once the frame size is known."""
+        if self.process is not None:
             return
 
-        # Get frame dimensions if not provided
         if self.frame_size is None:
             height, width = frame.shape[:2]
             self.frame_size = (width, height)
+        width, height = self.frame_size
 
-        # Create temporary file path for video without audio
-        if self.audio_path:
-            fd, self.temp_path = tempfile.mkstemp(suffix=".mp4")
-            os.close(fd)
-            video_path = self.temp_path
-        else:
-            video_path = self.output_path
+        # Exact frame rate: 29.97 is really 30000/1001
+        rate = Fraction(self.fps).limit_denominator(1001)
 
-        # Create video writer
-        fourcc = cv2.VideoWriter_fourcc(*self.codec)
-        self.writer = cv2.VideoWriter(video_path, fourcc, self.fps, self.frame_size)
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            # Raw BGR frames from this process
+            "-f", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{width}x{height}", "-framerate", f"{rate.numerator}/{rate.denominator}",
+            "-i", "pipe:0",
+        ]
+        if self.audio_source:
+            cmd += ["-i", self.audio_source]
+        cmd += ["-map", "0:v:0"]
+        if self.audio_source:
+            # No "-shortest": it trimmed video frames when the audio track was
+            # slightly shorter, breaking frame alignment with the input.
+            cmd += ["-map", "1:a:0", "-c:a", "aac"]
+        if width % 2 or height % 2:
+            # yuv420p needs even dimensions: drop the odd last row / column
+            cmd += ["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2"]
+        cmd += [
+            "-c:v", "libx264", "-crf", str(self.crf), "-preset", self.preset,
+            "-pix_fmt", "yuv420p",
+            self.output_path,
+        ]
 
-        if not self.writer.isOpened():
-            raise RuntimeError(
-                f"Failed to open VideoWriter with codec {self.codec} and fps {self.fps}"
-            )
+        # stderr goes to a file so a full pipe can never block ffmpeg
+        self._stderr = tempfile.TemporaryFile()
+        self.process = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=self._stderr
+        )
 
         logger.debug(
-            f"Initialized video writer with dimensions {self.frame_size} and fps {self.fps}"
+            f"Started ffmpeg for {width}x{height} @ {rate} fps, preset {self.preset}, "
+            f"crf {self.crf}, audio: {bool(self.audio_source)}"
         )
+
+    def _ffmpeg_error(self) -> str:
+        """ffmpeg's error output, for exceptions."""
+        if self._stderr is None:
+            return ""
+        self._stderr.seek(0)
+        return self._stderr.read().decode(errors="replace").strip()
+
+    def _fail(self, message: str) -> None:
+        """Stop ffmpeg, remove the partial output and raise."""
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait()
+        error = self._ffmpeg_error()
+        self.process = None
+        if os.path.exists(self.output_path):
+            try:
+                os.remove(self.output_path)
+            except OSError:
+                pass
+        raise RuntimeError(f"{message}: {error}" if error else message)
 
     def write_frame(self, frame: np.ndarray) -> None:
         """
@@ -189,20 +213,26 @@ class VideoWriter:
         Args:
             frame: Video frame to write
         """
-        if self.writer is None:
+        if self.process is None:
             self._init_writer(frame)
 
         # Ensure the frame has the correct data type
         if frame.dtype != np.uint8:
-            logger.warning(
-                f"Converting frame from {frame.dtype} to uint8 for VideoWriter compatibility"
-            )
+            logger.warning(f"Converting frame from {frame.dtype} to uint8")
             if np.issubdtype(frame.dtype, np.floating):
                 # Scale float values to 0-255 range
                 frame = cv2.convertScaleAbs(frame, alpha=255.0)
             else:
                 # For other types, use convertScaleAbs for proper conversion
                 frame = cv2.convertScaleAbs(frame)
+
+        # Ensure the frame has 3 channels in BGR format (OpenCV's default)
+        if len(frame.shape) == 2:  # Grayscale
+            frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+        elif frame.shape[2] == 4:  # RGBA
+            frame = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)
+        elif frame.shape[2] != 3:  # Not RGB/BGR
+            raise ValueError(f"Unsupported number of channels: {frame.shape[2]}")
 
         # Ensure the frame has the correct size
         current_height, current_width = frame.shape[:2]
@@ -214,170 +244,58 @@ class VideoWriter:
             )
             frame = cv2.resize(frame, self.frame_size)
 
-        # Ensure the frame has 3 channels in BGR format (OpenCV's default)
-        if len(frame.shape) == 2:  # Grayscale
-            frame = cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-        elif frame.shape[2] == 4:  # RGBA
-            frame = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)
-        elif frame.shape[2] != 3:  # Not RGB/BGR
-            raise ValueError(f"Unsupported number of channels: {frame.shape[2]}")
-
-        # Note: We assume 3-channel images are already in BGR format (OpenCV's default)
-        # and don't convert them to avoid potentially double-converting
-
-        self.writer.write(frame)
+        try:
+            self.process.stdin.write(np.ascontiguousarray(frame).data)
+        except (BrokenPipeError, OSError):
+            self._fail("ffmpeg stopped while writing the video")
         self.frame_count += 1
 
         # Show progress at intervals if total frames is known
         if self.total_expected_frames:
             if self.frame_count % max(1, self.total_expected_frames // 100) == 0:
                 logger.debug(
-                    f"\rWriting frame {self.frame_count}/{self.total_expected_frames} "
-                    f"({self.frame_count / self.total_expected_frames * 100:.1f}%)",
-                    end="",
-                    flush=True,
+                    f"Writing frame {self.frame_count}/{self.total_expected_frames} "
+                    f"({self.frame_count / self.total_expected_frames * 100:.1f}%)"
                 )
 
     def finalize(self) -> str:
         """
-        Finalize the video file and return the path.
+        Finish encoding and return the path.
 
         This method should be called after all frames have been written.
 
         Returns:
             Path to the output video file
         """
-        if self.writer is None:
+        if self.process is None:
             raise ValueError("No frames have been written")
 
-        # Release writer
-        self.writer.release()
-        self.writer = None
+        try:
+            self.process.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+        return_code = self.process.wait()
+        if return_code != 0:
+            self._fail(f"ffmpeg failed with exit code {return_code}")
+        self.process = None
+        self._stderr.close()
+        self._stderr = None
 
-        # Show final count
-        logger.debug(f"\rWrote {self.frame_count} frames (100%)" + " " * 20)
-
-        # Combine with audio if available
-        if self.audio_path and os.path.exists(self.audio_path):
-            self._combine_audio_video()
+        logger.debug(f"Wrote {self.frame_count} frames to {self.output_path}")
+        if self.input_frame_count and self.frame_count != self.input_frame_count:
+            logger.debug(
+                f"Input reported {self.input_frame_count} frames, wrote {self.frame_count}"
+            )
 
         return self.output_path
 
-    def _combine_audio_video(self) -> None:
-        """Combine the video with the audio stream."""
-        try:
-            logger.debug("Combining video with audio...")
-
-            # First, get input video stream info to verify frame rate consistency
-            probe_cmd = [
-                "ffprobe",
-                "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=r_frame_rate",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                self.temp_path,
-            ]
-
-            probe_result = subprocess.run(
-                probe_cmd, check=True, capture_output=True, text=True
-            )
-            frame_rate_str = probe_result.stdout.strip()
-            logger.debug(f"Detected video frame rate: {frame_rate_str}")
-
-            # Use more accurate ffmpeg command for proper audio sync
-            cmd = [
-                "ffmpeg",
-                "-i", self.temp_path,  # Video input
-                "-i", self.audio_path,  # Audio input
-                "-c:v", "libx264",  # Use libx264 encoder (very widely supported)
-                "-crf", "18",      # Quality setting
-                # "-preset", "fast", # Speed/quality tradeoff
-                "-c:a", "aac",     # AAC audio codec
-                "-fps_mode", "cfr",  # Keep every frame at constant rate (-vsync was removed in newer ffmpeg)
-                "-map", "0:v:0",   # Use video from first input
-                "-map", "1:a:0",   # Use audio from second input
-                # No "-shortest": it trimmed video frames when the audio track was
-                # slightly shorter, breaking frame alignment with the input.
-                "-y",              # Overwrite output file
-                self.output_path,
-            ]
-
-            # Run the command
-            result = subprocess.run(
-                cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            )
-            logger.debug("Audio/video combination complete")
-
-            # Verify output duration matches original
-            try:
-                # Get durations
-                orig_duration_cmd = [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    self.temp_path,
-                ]
-
-                output_duration_cmd = [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "default=noprint_wrappers=1:nokey=1",
-                    self.output_path,
-                ]
-
-                orig_result = subprocess.run(
-                    orig_duration_cmd, check=True, capture_output=True, text=True
-                )
-                output_result = subprocess.run(
-                    output_duration_cmd, check=True, capture_output=True, text=True
-                )
-
-                orig_duration = float(orig_result.stdout.strip())
-                output_duration = float(output_result.stdout.strip())
-
-                logger.debug(f"Original video duration: {orig_duration:.2f}s")
-                logger.debug(f"Output video duration: {output_duration:.2f}s")
-
-                # Check for significant mismatch (more than 1 second or 5%)
-                if abs(orig_duration - output_duration) > max(
-                    1.0, orig_duration * 0.05
-                ):
-                    logger.warning(
-                        f"Output video duration ({output_duration:.2f}s) differs significantly from original ({orig_duration:.2f}s)"
-                    )
-                    logger.warning(
-                        "This might indicate an issue with audio/video synchronization"
-                    )
-
-            except Exception as e:
-                logger.warning(f"Could not verify output duration: {e}")
-
-            # Remove temporary video file
-            if os.path.exists(self.temp_path):
-                os.remove(self.temp_path)
-
-        except (subprocess.SubprocessError, OSError) as e:
-            logger.warning(f"Could not combine audio and video: {e}")
-            # If combining fails, use the video-only file
-            if os.path.exists(self.temp_path):
-                os.replace(self.temp_path, self.output_path)  # rename fails on Windows if the output exists
-
     def __del__(self):
         """Clean up resources."""
-        if hasattr(self, "writer") and self.writer is not None:
-            self.writer.release()
-
-        # Remove temporary video file
-        if self.temp_path and os.path.exists(self.temp_path):
+        if getattr(self, "process", None) is not None:
             try:
-                os.remove(self.temp_path)
+                self.process.kill()
+                self.process.wait()
             except OSError:
                 pass
+        if getattr(self, "_stderr", None) is not None:
+            self._stderr.close()

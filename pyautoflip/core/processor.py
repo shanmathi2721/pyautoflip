@@ -40,6 +40,7 @@ class AutoFlipProcessor:
         padding_method: str = "blur",
         debug_mode: bool = False,
         detection_method: str = "detection",
+        encoder_preset: str = "veryfast",
     ):
         """
         Initialize the AutoFlip processor.
@@ -51,6 +52,9 @@ class AutoFlipProcessor:
             debug_mode: If True, draw debug visualizations
             detection_method: "detection" for face/object detection pipeline,
                             "saliency" for UNISAL saliency-based pipeline
+            encoder_preset: libx264 preset for the output (e.g. "veryfast",
+                            "medium"); faster presets encode quicker at slightly
+                            lower quality
         """
         self.target_aspect_ratio = self._parse_aspect_ratio(target_aspect_ratio)
         self.target_aspect_ratio_str = target_aspect_ratio
@@ -58,6 +62,7 @@ class AutoFlipProcessor:
         self.padding_method = padding_method
         self.debug_mode = debug_mode
         self.detection_method = detection_method
+        self.encoder_preset = encoder_preset
 
         logger.debug(
             f"Initializing AutoFlipProcessor with target AR: {target_aspect_ratio}, "
@@ -127,7 +132,11 @@ class AutoFlipProcessor:
         # Step 3: Detect scene boundaries
         scene_boundaries = self._detect_scenes(input_path, metadata["frame_count"])
 
-        # Step 4: Process each scene
+        # Step 4: Process the scenes. The video is read twice, front to back,
+        # without seeking: once to collect the key frames and work out every
+        # scene's crop windows, once to crop the frames and write them. (Seeking
+        # to each key frame decoded the video from the previous keyframe every
+        # time, which cost several full decodes of the video.)
         if self.detection_method == "saliency":
             total_frames_processed = self._process_scenes_saliency(
                 scene_boundaries, video_reader, video_writer
@@ -137,8 +146,10 @@ class AutoFlipProcessor:
                 scene_boundaries, video_reader, video_writer
             )
 
-        # Step 5: Finalize output video
+        # Step 5: Finish encoding (ffmpeg flushes its last frames)
+        finalize_start = time.time()
         output_path = video_writer.finalize()
+        self.timing_info["finalize"] = time.time() - finalize_start
 
         # Log summary statistics
         self._log_processing_summary(total_start_time, total_frames_processed)
@@ -241,8 +252,13 @@ class AutoFlipProcessor:
             output_path: Path to save the output video
             video_reader: VideoReader object
         """
+        # The audio is taken straight from the input video
+        audio_source = video_reader.video_path if video_reader.has_audio() else None
         video_writer = VideoWriter(
-            output_path, fps=video_reader.fps, audio_path=video_reader.extract_audio()
+            output_path,
+            fps=video_reader.fps,
+            audio_source=audio_source,
+            preset=self.encoder_preset,
         )
 
         # Pass input metadata to the writer to help with verification
@@ -252,6 +268,22 @@ class AutoFlipProcessor:
         )
 
         return video_writer
+
+    @staticmethod
+    def _key_frame_offsets(scene_length: int) -> List[int]:
+        """Key frames of a scene, as offsets from its first frame: evenly spaced
+        from the first to the last frame."""
+        # sample less frequently for longer scenes (>30s at 30fps)
+        if scene_length > 900:  # >30 seconds at 30fps
+            num_samples = min(10, max(3, scene_length // 60))  # 1 every 2 seconds
+        else:
+            num_samples = min(15, max(3, scene_length // 30))  # 1 every second
+        return sorted([int(i) for i in np.linspace(0, scene_length - 1, num_samples)])
+
+    @staticmethod
+    def _talking_head_offsets(scene_length: int) -> List[int]:
+        """Frames sampled by the talking head check: start, middle, end."""
+        return [0, scene_length // 2, scene_length - 1]
 
     def _process_scenes(
         self,
@@ -269,53 +301,137 @@ class AutoFlipProcessor:
         Returns:
             Total number of frames processed
         """
-        total_detection_time = 0
-        total_cropping_time = 0
-        total_frames_processed = 0
+        # Read 1: key frames, detections and crop windows of every scene
+        detection_start_time = time.time()
+        reader = ForwardFrameReader(video_reader.cap)
+        scene_plans = []
 
-        # Process each scene sequentially
         for scene_idx, (start_frame, end_frame) in tqdm(
             enumerate(scene_boundaries),
             total=len(scene_boundaries),
-            desc="Processing scenes",
+            desc="Analysing scenes",
         ):
             scene_length = end_frame - start_frame
             logger.debug(
-                f"Processing scene {scene_idx+1}/{len(scene_boundaries)} with {scene_length} frames..."
+                f"Analysing scene {scene_idx+1}/{len(scene_boundaries)} with {scene_length} frames..."
             )
-
-            # Get key frames and detections
-            detection_start_time = time.time()
-            key_frame_data = self._process_key_frames(
-                video_reader, start_frame, scene_length
-            )
-
-            if not key_frame_data:
-                logger.error("No key frames available for scene processing")
+            if scene_length <= 0:
+                scene_plans.append(None)
                 continue
 
-            detection_time = time.time() - detection_start_time
-            total_detection_time += detection_time
+            key_frame_data = self._process_key_frames(reader, start_frame, scene_length)
+            if not key_frame_data:
+                logger.error("No key frames available for scene processing")
+                scene_plans.append(None)
+                continue
 
-            # Process the scene with crop windows
-            cropping_start_time = time.time()
-            frames_processed = self._apply_cropping(
-                video_reader, video_writer, start_frame, scene_length, key_frame_data
-            )
+            scene_plans.append(self._plan_scene_crop(scene_length, key_frame_data))
 
-            total_frames_processed += frames_processed
-            cropping_time = time.time() - cropping_start_time
-            total_cropping_time += cropping_time
+        self.timing_info["detection"] = time.time() - detection_start_time
 
-            logger.debug(f"Scene {scene_idx+1} processing summary:")
-            logger.debug(f"    - Detection time: {detection_time:.2f} seconds")
-            logger.debug(f"    - Cropping time: {cropping_time:.2f} seconds")
-            logger.debug(f"    - Processed {scene_length} frames")
+        # Read 2: crop every frame and write it
+        cropping_start_time = time.time()
+        video_reader.reopen()
+        reader = ForwardFrameReader(video_reader.cap)
+        total_frames_processed = 0
+        max_workers = os.cpu_count() or 4
 
-        self.timing_info["detection"] = total_detection_time
-        self.timing_info["cropping"] = total_cropping_time
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for (start_frame, end_frame), plan in tqdm(
+                list(zip(scene_boundaries, scene_plans)), desc="Cropping scenes"
+            ):
+                if plan is None:
+                    # Skipped scene: its frames are not written, as before
+                    continue
+                cropper, rel_crop_windows = plan
+                total_frames_processed += self._apply_cropping(
+                    reader,
+                    video_writer,
+                    executor,
+                    start_frame,
+                    end_frame - start_frame,
+                    rel_crop_windows,
+                    cropper.apply_crop_window,
+                )
+
+        self.timing_info["cropping"] = time.time() - cropping_start_time
 
         return total_frames_processed
+
+    def _plan_scene_crop(self, scene_length: int, key_frame_data: Dict[str, Any]):
+        """Work out the crop window of every frame of a scene.
+
+        Returns:
+            (cropper, relative crop windows), the cropper being needed to apply them
+        """
+        cropper = SceneCropper(
+            target_aspect_ratio=self.target_aspect_ratio,
+            motion_threshold=self.motion_threshold,
+            padding_method=self.padding_method,
+            debug_mode=self.debug_mode,
+        )
+        try:
+            rel_crop_windows = cropper.process_scene(
+                key_frame_data["key_frames"],
+                key_frame_data["face_detections"],
+                key_frame_data["object_detections"],
+                scene_length,
+            )
+            if not rel_crop_windows:
+                raise ValueError("No crop windows generated")
+        except Exception as e:
+            logger.error(f"Scene cropping failed: {e}.")
+            raise e
+        return cropper, rel_crop_windows
+
+    def _apply_cropping(
+        self,
+        reader: "ForwardFrameReader",
+        video_writer: VideoWriter,
+        executor: concurrent.futures.Executor,
+        start_frame: int,
+        scene_length: int,
+        rel_crop_windows: List[Tuple],
+        crop_frame,
+    ) -> int:
+        """Read a scene's frames in order, crop them in parallel and write them.
+
+        Args:
+            reader: Forward reader of the video
+            video_writer: VideoWriter object
+            executor: Thread pool for cropping
+            start_frame: Start frame of the scene
+            scene_length: Length of the scene
+            rel_crop_windows: Crop window of every frame of the scene
+            crop_frame: Function (frame, crop window) -> output frame
+
+        Returns:
+            Number of frames written
+        """
+        frames_processed = 0
+        # Process frames in batches to avoid memory issues
+        batch_size = 60
+        current_frame = 0
+
+        while current_frame < scene_length:
+            batch_end = min(current_frame + batch_size, scene_length)
+            batch_frames = []
+
+            for i in range(current_frame, batch_end):
+                frame = reader.read_at(start_frame + i)
+                if frame is None:
+                    logger.warning(f"Failed to read frame at position {start_frame + i}")
+                    continue
+                batch_frames.append((frame, rel_crop_windows[i]))
+
+            cropped_batch = list(executor.map(lambda x: crop_frame(x[0], x[1]), batch_frames))
+            for cropped_frame in cropped_batch:
+                video_writer.write_frame(cropped_frame)
+                frames_processed += 1
+
+            current_frame = batch_end
+
+        return frames_processed
 
     def _process_scenes_saliency(
         self,
@@ -324,125 +440,116 @@ class AutoFlipProcessor:
         video_writer: VideoWriter,
     ) -> int:
         """Process scenes using the saliency-based pipeline."""
-        total_detection_time = 0
-        total_cropping_time = 0
-        total_frames_processed = 0
-
         saliency_cropper = SaliencyCropper(
             target_aspect_ratio=self.target_aspect_ratio,
             motion_threshold=self.motion_threshold,
             padding_method=self.padding_method,
         )
 
-        max_workers = os.cpu_count() or 4
+        # Read 1: sampled frames and crop windows of every scene
+        detection_start = time.time()
+        reader = ForwardFrameReader(video_reader.cap)
+        scene_plans = []
 
-        for scene_idx, (start_frame, end_frame) in tqdm(
-            enumerate(scene_boundaries),
-            total=len(scene_boundaries),
-            desc="Processing scenes",
-        ):
+        for start_frame, end_frame in tqdm(scene_boundaries, desc="Analysing scenes"):
             scene_length = end_frame - start_frame
+            if scene_length <= 0:
+                scene_plans.append(None)
+                continue
 
             # Sample key frames for this scene
-            detection_start = time.time()
             n_samples = min(scene_length, saliency_cropper.max_frames_per_scene)
             sample_indices = sorted(
                 [int(i) for i in np.linspace(0, scene_length - 1, max(2, n_samples))]
             )
-
-            key_frames = []
-            for idx in sample_indices:
-                video_reader.cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame + idx)
-                ret, frame = video_reader.cap.read()
-                if ret:
-                    key_frames.append(frame)
+            frames = {}
+            for idx in sorted(set(sample_indices)):
+                frame = reader.read_at(start_frame + idx)
+                if frame is not None:
+                    frames[idx] = frame
+            key_frames = [frames[idx] for idx in sample_indices if idx in frames]
 
             if not key_frames:
+                scene_plans.append(None)
                 continue
 
             # Process scene to get crop windows
             rel_crop_windows = saliency_cropper.process_scene(key_frames, scene_length)
-            detection_time = time.time() - detection_start
-            total_detection_time += detection_time
-
             if not rel_crop_windows:
+                scene_plans.append(None)
                 continue
+            # The split-screen decision is per scene: keep it for the render
+            scene_plans.append((rel_crop_windows, saliency_cropper._split_faces))
 
-            # Apply crops to all frames
-            cropping_start = time.time()
-            video_reader.cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
+        self.timing_info["detection"] = time.time() - detection_start
 
-            batch_size = 60
-            current_frame = 0
+        # Read 2: crop every frame and write it
+        cropping_start = time.time()
+        video_reader.reopen()
+        reader = ForwardFrameReader(video_reader.cap)
+        total_frames_processed = 0
+        max_workers = os.cpu_count() or 4
 
-            while current_frame < scene_length:
-                batch_end = min(current_frame + batch_size, scene_length)
-                batch_frames = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for (start_frame, end_frame), plan in tqdm(
+                list(zip(scene_boundaries, scene_plans)), desc="Cropping scenes"
+            ):
+                if plan is None:
+                    continue
+                scene_length = end_frame - start_frame
+                rel_crop_windows, saliency_cropper._split_faces = plan
 
-                for i in range(current_frame, batch_end):
-                    ret, frame = video_reader.cap.read()
-                    if not ret:
+                if not saliency_cropper.needs_split_screen():
+                    total_frames_processed += self._apply_cropping(
+                        reader,
+                        video_writer,
+                        executor,
+                        start_frame,
+                        scene_length,
+                        rel_crop_windows,
+                        saliency_cropper.apply_crop_window,
+                    )
+                    continue
+
+                for i in range(scene_length):
+                    frame = reader.read_at(start_frame + i)
+                    if frame is None:
                         continue
-                    batch_frames.append((frame, rel_crop_windows[i]))
+                    result = saliency_cropper.apply_split_screen(frame)
+                    if result is None:
+                        result = saliency_cropper.apply_crop_window(frame, rel_crop_windows[i])
+                    video_writer.write_frame(result)
+                    total_frames_processed += 1
 
-                if saliency_cropper.needs_split_screen():
-                    for frame, _ in batch_frames:
-                        result = saliency_cropper.apply_split_screen(frame)
-                        if result is None:
-                            result = saliency_cropper.apply_crop_window(frame, rel_crop_windows[current_frame])
-                        video_writer.write_frame(result)
-                        total_frames_processed += 1
-                else:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                        cropped_batch = list(executor.map(
-                            lambda x: saliency_cropper.apply_crop_window(x[0], x[1]),
-                            batch_frames
-                        ))
-                    for cropped_frame in cropped_batch:
-                        video_writer.write_frame(cropped_frame)
-                        total_frames_processed += 1
-
-                current_frame = batch_end
-
-            total_cropping_time += time.time() - cropping_start
-
-        self.timing_info["detection"] = total_detection_time
-        self.timing_info["cropping"] = total_cropping_time
+        self.timing_info["cropping"] = time.time() - cropping_start
         return total_frames_processed
 
-    def _quick_talking_head_check(
-        self, video_reader: VideoReader, start_frame: int, scene_length: int
-    ) -> bool:
+    def _quick_talking_head_check(self, frames: List[np.ndarray]) -> bool:
         """
         Quick check if scene is likely a talking head (face-only content).
 
-        Samples 3 frames and checks if faces are consistently present.
-        This allows us to skip expensive object detection.
+        Checks whether faces are consistently present in 3 frames (start,
+        middle, end). This allows us to skip expensive object detection.
 
         Args:
-            video_reader: VideoReader object
-            start_frame: Start frame of the scene
-            scene_length: Length of the scene
+            frames: The 3 sampled frames (None where a frame could not be read)
 
         Returns:
             True if likely a talking head scene, False otherwise
         """
-        # Sample just 3 frames (start, middle, end)
-        sample_indices = [0, scene_length // 2, scene_length - 1]
         face_count = 0
 
-        for idx in sample_indices:
-            video_reader.cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame + idx)
-            ret, frame = video_reader.cap.read()
-            if ret:
-                # Use small frame for quick detection
-                small_frame = cv2.resize(frame, (320, 320))
-                try:
-                    faces = self.face_detector.detect(small_frame)
-                    if len(faces) > 0:
-                        face_count += 1
-                except Exception as e:
-                    logger.debug(f"Face detection failed in quick check: {e}")
+        for frame in frames:
+            if frame is None:
+                continue
+            # Use small frame for quick detection
+            small_frame = cv2.resize(frame, (320, 320))
+            try:
+                faces = self.face_detector.detect(small_frame)
+                if len(faces) > 0:
+                    face_count += 1
+            except Exception as e:
+                logger.debug(f"Face detection failed in quick check: {e}")
 
         # If 2 out of 3 frames have faces, likely talking head
         is_talking_head = face_count >= 2
@@ -450,74 +557,64 @@ class AutoFlipProcessor:
         return is_talking_head
 
     def _process_key_frames(
-        self, video_reader: VideoReader, start_frame: int, scene_length: int
+        self, reader: "ForwardFrameReader", start_frame: int, scene_length: int
     ) -> Dict[str, Any]:
-        """Sample and process key frames for content detection."""
-        # Select key frame indices (sparse sampling)
-        frame_count = scene_length
-        # sample less frequently for longer scenes (>30s at 30fps)
-        if frame_count > 900:  # >30 seconds at 30fps
-            num_samples = min(10, max(3, frame_count // 60))  # 1 every 2 seconds
-        else:
-            num_samples = min(15, max(3, frame_count // 30))  # 1 every second
-        relative_key_indices = sorted(
-            [int(i) for i in np.linspace(0, frame_count - 1, num_samples)]
-        )
-        # Convert to absolute frame indices
-        key_frame_indices = [idx + start_frame for idx in relative_key_indices]
+        """Read the scene's key frames (in order, no seeking) and detect content."""
+        relative_key_indices = self._key_frame_offsets(scene_length)
+        talking_head_indices = self._talking_head_offsets(scene_length)
 
         logger.debug(
-            f"Selected {len(key_frame_indices)} key frames for content detection"
+            f"Selected {len(relative_key_indices)} key frames for content detection"
         )
+
+        # Read every frame the scene needs in one forward pass
+        frames = {}
+        for idx in sorted(set(relative_key_indices) | set(talking_head_indices)):
+            frame = reader.read_at(start_frame + idx)
+            if frame is not None:
+                frames[idx] = frame
 
         # quick check if this is a talking head scene
         is_likely_talking_head = self._quick_talking_head_check(
-            video_reader, start_frame, scene_length
+            [frames.get(idx) for idx in talking_head_indices]
         )
         if is_likely_talking_head:
             logger.debug("Detected talking head scene - skipping object detection")
 
-        # Read only the key frames
         key_frames = {}
         face_detections = {}
         object_detections = {}
 
-        # Read and process key frames only
-        for key_idx in key_frame_indices:
-            # Skip frames if needed to reach the next key frame
-            video_reader.cap.set(cv2.CAP_PROP_POS_FRAMES, key_idx)
-
-            # Read the key frame
-            ret, frame = video_reader.cap.read()
-            if not ret:
-                logger.warning(f"Failed to read frame at position {key_idx}")
+        for idx in relative_key_indices:
+            frame = frames.get(idx)
+            if frame is None:
+                logger.warning(f"Failed to read frame at position {start_frame + idx}")
                 continue
 
             # Store frame
-            key_frames[key_idx - start_frame] = frame
+            key_frames[idx] = frame
 
-            resized_frame = frame.copy()
             # use 320x320 for faster detection
-            resized_frame = cv2.resize(resized_frame, (320, 320))
+            resized_frame = cv2.resize(frame, (320, 320))
             # Detect faces
             try:
                 faces = self.face_detector.detect(resized_frame)
-                face_detections[key_idx - start_frame] = faces
+                face_detections[idx] = faces
             except Exception as e:
-                logger.error(f"Face detection failed for frame {key_idx}: {e}")
-                face_detections[key_idx - start_frame] = []
+                logger.error(f"Face detection failed for frame {start_frame + idx}: {e}")
+                face_detections[idx] = []
 
             # detect objects (skip if talking head to save time)
             if not is_likely_talking_head:
                 try:
                     objects = self.object_detector.detect(resized_frame)
-                    object_detections[key_idx - start_frame] = objects
+                    object_detections[idx] = objects
                 except Exception as e:
-                    logger.error(f"Object detection failed for frame {key_idx}: {e}")
-                    object_detections[key_idx - start_frame] = []
+                    logger.error(f"Object detection failed for frame {start_frame + idx}: {e}")
+                    object_detections[idx] = []
             else:
                 # skip object detection for talking heads
-                object_detections[key_idx - start_frame] = []
+                object_detections[idx] = []
 
         if not key_frames:
             return None
@@ -527,95 +624,6 @@ class AutoFlipProcessor:
             "face_detections": face_detections,
             "object_detections": object_detections,
         }
-
-    def _apply_cropping(
-        self,
-        video_reader: VideoReader,
-        video_writer: VideoWriter,
-        start_frame: int,
-        scene_length: int,
-        key_frame_data: Dict[str, Any],
-    ) -> int:
-        """Apply cropping to the scene using the key frame detections.
-
-        Args:
-            video_reader: VideoReader object
-            video_writer: VideoWriter object
-            start_frame: Start frame of the scene
-            scene_length: Length of the scene
-            key_frame_data: Key frame data
-
-        Returns:
-            Total number of frames processed
-        """
-        frames_processed = 0
-
-        # Create scene cropper
-        cropper = SceneCropper(
-            target_aspect_ratio=self.target_aspect_ratio,
-            motion_threshold=self.motion_threshold,
-            padding_method=self.padding_method,
-            debug_mode=self.debug_mode,
-        )
-
-        try:
-            # Process scene to get crop windows
-            rel_crop_windows = cropper.process_scene(
-                key_frame_data["key_frames"],
-                key_frame_data["face_detections"],
-                key_frame_data["object_detections"],
-                scene_length,
-            )
-
-            if not rel_crop_windows:
-                raise ValueError("No crop windows generated")
-
-            # Return to the beginning of the scene
-            video_reader.cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-            
-            # Process frames in batches to avoid memory issues
-            batch_size = 60
-            current_frame = 0
-            
-            while current_frame < scene_length:
-                # Calculate batch range
-                batch_end = min(current_frame + batch_size, scene_length)
-                batch_frames = []
-                
-                # Read batch of frames
-                for i in range(current_frame, batch_end):
-                    ret, frame = video_reader.cap.read()
-                    if not ret:
-                        logger.warning(
-                            f"Failed to read frame at position {start_frame + i}"
-                        )
-                        continue
-                    
-                    rel_crop_window = rel_crop_windows[i]
-                    batch_frames.append((frame, rel_crop_window))
-                
-                # Process batch in parallel
-                # use all available CPU cores
-                max_workers = os.cpu_count() or 4
-                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    cropped_batch = list(executor.map(
-                        lambda x: cropper.apply_crop_window(x[0], x[1]),
-                        batch_frames
-                    ))
-                
-                # Write batch to output
-                for cropped_frame in cropped_batch:
-                    video_writer.write_frame(cropped_frame)
-                    frames_processed += 1
-                
-                # Move to next batch
-                current_frame = batch_end
-
-        except Exception as e:
-            logger.error(f"Scene cropping failed: {e}.")
-            raise e
-
-        return frames_processed
 
     def _log_processing_summary(self, total_start_time, total_frames_processed):
         """Log the processing summary statistics."""
@@ -638,6 +646,43 @@ class AutoFlipProcessor:
             f"Content detection: {self.timing_info['detection']:.2f} seconds ({self.timing_info['detection'] / self.timing_info['total'] * 100:.1f}%)"
         )
         print(
-            f"Cropping: {self.timing_info['cropping']:.2f} seconds ({self.timing_info['cropping'] / self.timing_info['total'] * 100:.1f}%)"
+            f"Cropping + encoding: {self.timing_info['cropping']:.2f} seconds ({self.timing_info['cropping'] / self.timing_info['total'] * 100:.1f}%)"
+        )
+        print(
+            f"Encoding finish: {self.timing_info.get('finalize', 0):.2f} seconds ({self.timing_info.get('finalize', 0) / self.timing_info['total'] * 100:.1f}%)"
         )
         print("===========================")
+
+
+class ForwardFrameReader:
+    """
+    Reads frames of a cv2.VideoCapture in increasing frame order, never seeking.
+
+    Frames that are not needed are only decoded (grab), not converted to BGR.
+    """
+
+    def __init__(self, cap: cv2.VideoCapture):
+        self.cap = cap
+        self.position = 0  # index of the frame the next read returns
+        self.ended = False
+
+    def read_at(self, index: int):
+        """Return frame `index`, or None if the video ends before it."""
+        if index < self.position:
+            raise ValueError(
+                f"Frame {index} was requested after frame {self.position - 1}: "
+                "frames must be read in increasing order"
+            )
+        if self.ended:
+            return None
+        while self.position < index:
+            if not self.cap.grab():
+                self.ended = True
+                return None
+            self.position += 1
+        ret, frame = self.cap.read()
+        if not ret:
+            self.ended = True
+            return None
+        self.position += 1
+        return frame
